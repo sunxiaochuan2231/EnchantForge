@@ -1,0 +1,42 @@
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        # with:
+        #   xmake-version: branch@master
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/.xmake
+          key: xmake-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            xmake-
+
+      - run: |
+          xmake repo -u
+
+      - run: |
+          xmake repo --add -g levimc-repo https://github.com/LiteLDev/xmake-repo.git
+          xrepo install -y -j1 -p windows -a x64 -m release -f "target_type=server" "levilamina 26.10.14"
+          xrepo install -y -j1 -p windows -a x64 -m release levibuildscript
+
+      - run: |
+          xmake f -a x64 -m release -p windows -v --target_type=server -y
+
+      - run: |
+          xmake -v -y -j1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-server-windows-x64
+          path: |
+            bin/
