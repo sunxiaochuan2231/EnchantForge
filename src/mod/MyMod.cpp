@@ -20,6 +20,7 @@
 #include "ll/api/event/player/PlayerDestroyBlockEvent.h"
 #include "ll/api/event/player/PlayerDisconnectEvent.h"
 #include "ll/api/event/player/PlayerJoinEvent.h"
+#include "ll/api/event/player/PlayerRespawnEvent.h"
 #include "ll/api/event/player/PlayerUseItemEvent.h"
 #include "ll/api/event/world/ServerLevelTickEvent.h"
 #include "ll/api/form/CustomForm.h"
@@ -63,6 +64,7 @@ constexpr std::string_view kUpgradeMarker = "[EFUPGRADE]";
 constexpr std::string_view kUsesMarker    = "[EFUSES:return_twice:";
 constexpr std::int64_t     kRandomScrollPrice = 100000;
 constexpr int              kLongEffectTicks   = 20 * 60 * 60;
+constexpr int              kPermanentEffectTicks = std::numeric_limits<int>::max();
 
 std::array<EnchantDefinition, 7> const kVersion3Enchants{{
     {"memory_strike", "识忆", "mace", 1, 4.0},
@@ -217,11 +219,19 @@ int readReviveUses(ItemStack const& item) {
     return 0;
 }
 
+void writeCustomLore(ItemStack& item, std::vector<std::string> const& lore) {
+    if (lore.empty()) {
+        item.clearCustomLore();
+        return;
+    }
+    item.setCustomLore(lore);
+}
+
 void setReviveUses(ItemStack& item, int uses) {
     auto lore = item.getCustomLore();
     std::erase_if(lore, [](std::string const& line) { return line.find(kUsesMarker) != std::string::npos; });
     if (uses > 0) lore.emplace_back(fmt::format("§8[EFUSES:return_twice:{}]", uses));
-    item.setCustomLore(lore);
+    writeCustomLore(item, lore);
 }
 
 void setCustomName(ItemStack& item, std::string name) {
@@ -256,7 +266,7 @@ void applyCustomEnchant(ItemStack& item, EnchantDefinition const& definition, in
     auto key  = fmt::format("[EF:{}:", definition.id);
     std::erase_if(lore, [&key](std::string const& line) { return line.find(key) != std::string::npos; });
     lore.emplace_back(fmt::format("§r§b{} {} §8[EF:{}:{}]", definition.name, level, definition.id, level));
-    item.setCustomLore(lore);
+    writeCustomLore(item, lore);
     if (definition.id == "return_twice") setReviveUses(item, 2);
 }
 
@@ -269,8 +279,11 @@ bool removeCustomEnchant(ItemStack& item, std::string const& id) {
             || (id == "return_twice" && line.find(kUsesMarker) != std::string::npos);
     });
     if (lore.size() == oldSize) return false;
-    item.setCustomLore(lore);
-    return true;
+    writeCustomLore(item, lore);
+    return std::ranges::none_of(item.getCustomLore(), [&enchantKey, &id](std::string const& line) {
+        return line.find(enchantKey) != std::string::npos
+            || (id == "return_twice" && line.find(kUsesMarker) != std::string::npos);
+    });
 }
 
 ItemStack makeScroll(EnchantDefinition const& definition, int level) {
@@ -514,6 +527,12 @@ void MyMod::registerEvents() {
         refreshCache(event.self(), true);
     }));
 
+    mListeners.emplace_back(bus.emplaceListener<ll::event::PlayerRespawnEvent>([this](auto& event) {
+        auto key = event.self().getUuid().asString();
+        auto it  = mCache.find(key);
+        if (it != mCache.end()) it->second.grantedFlight = false;
+    }));
+
     mListeners.emplace_back(bus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](auto& event) {
         auto key = event.self().getUuid().asString();
         mCache.erase(key);
@@ -649,8 +668,15 @@ void MyMod::tickPlayer(Player& player) {
     }
 
     bool hasFlight = levelOf(data.armor[static_cast<int>(SharedTypes::Legacy::ArmorSlot::Legs)], "skyward") > 0;
+    // Keep the permission, not the movement state, in sync. Login/respawn
+    // ability packets can overwrite an earlier grant, so check the actual
+    // server-side permission instead of trusting only our cache. Once MayFly
+    // is present this sends nothing and leaves Flying, Elytra and falling
+    // entirely to vanilla movement, avoiding rubber-banding.
     if (hasFlight) {
-        player.setAbility(AbilitiesIndex::MayFly, true);
+        if (!player.canUseAbility(AbilitiesIndex::MayFly)) {
+            player.setAbility(AbilitiesIndex::MayFly, true);
+        }
         data.grantedFlight = true;
     } else if (data.grantedFlight && player.getPlayerGameType() != GameType::Creative
                && player.getPlayerGameType() != GameType::Spectator) {
@@ -670,12 +696,17 @@ void MyMod::tickPlayer(Player& player) {
     }
 
     int lifeLevel = levelOf(data.armor[static_cast<int>(SharedTypes::Legacy::ArmorSlot::Torso)], "life_boost");
-    if (lifeLevel > 0 && (refreshEffects || !data.grantedLifeBoost)) {
-        addEffect(player, MobEffect::HEALTH_BOOST(), mConfig.effectRefreshTicks + 40, lifeLevel - 1);
+    auto* healthBoost = MobEffect::HEALTH_BOOST();
+    bool healthBoostMissing = healthBoost && !player.hasEffect(*healthBoost);
+    if (lifeLevel > 0 && (!data.grantedLifeBoost || data.grantedLifeBoostLevel != lifeLevel ||
+                          (refreshEffects && healthBoostMissing))) {
+        addEffect(player, healthBoost, kPermanentEffectTicks, lifeLevel - 1);
         data.grantedLifeBoost = true;
+        data.grantedLifeBoostLevel = lifeLevel;
     } else if (lifeLevel <= 0 && data.grantedLifeBoost) {
-        if (MobEffect::HEALTH_BOOST()) player.removeEffect(static_cast<int>(MobEffect::HEALTH_BOOST()->mId));
+        if (healthBoost) player.removeEffect(static_cast<int>(healthBoost->mId));
         data.grantedLifeBoost = false;
+        data.grantedLifeBoostLevel = 0;
     }
 
     if (levelOf(data.armor[static_cast<int>(SharedTypes::Legacy::ArmorSlot::Feet)], "lava_walker") > 0) {
@@ -1005,17 +1036,26 @@ void MyMod::openRemoveEnchantMenu(Player& player) {
     for (auto const& choice : choices) {
         form.appendButton(fmt::format("§c{} §f{}级", choice.name, choice.level), [this, choice](Player& p) {
             playUiClick(p);
-            auto held = p.getInventory().getItemNonConst(p.getSelectedItemSlot());
+            auto& inventory = p.getInventory();
+            auto selectedSlot = p.getSelectedItemSlot();
+            auto held = inventory.getItemNonConst(selectedSlot);
             if (!held || held->isNull()) {
                 p.sendMessage("§c手持物品已变化，请重新打开菜单");
                 return;
             }
-            auto current = readValidCustomEnchants(*held, mConfig.enchants);
-            if (levelOf(current, choice.id) != choice.level || !removeCustomEnchant(*held, choice.id)) {
+            ItemStack updated(*held);
+            auto current = readValidCustomEnchants(updated, mConfig.enchants);
+            if (levelOf(current, choice.id) != choice.level || !removeCustomEnchant(updated, choice.id)) {
                 p.sendMessage("§c物品附魔已变化，请重新打开菜单");
                 return;
             }
-            notifyInventory(p, p.getSelectedItemSlot());
+            inventory.setItem(selectedSlot, updated);
+            auto const& committed = inventory.getItem(selectedSlot);
+            if (levelOf(readCustomEnchants(committed), choice.id) > 0) {
+                p.sendMessage("§c附魔褪去写回失败，请重新尝试");
+                return;
+            }
+            notifyInventory(p, selectedSlot);
             refreshCache(p, true);
             playUiSuccess(p);
             p.sendMessage(fmt::format("§a已褪去 {}，未返还卷轴", choice.name));

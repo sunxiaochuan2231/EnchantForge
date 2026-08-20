@@ -69,6 +69,7 @@ struct EquipmentCache {
     bool                                grantedFlight  = false;
     bool                                grantedNightVision = false;
     bool                                grantedLifeBoost   = false;
+    int                                 grantedLifeBoostLevel = 0;
 };
 
 struct TemporaryBlock {

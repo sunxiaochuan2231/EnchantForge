@@ -1,7 +1,7 @@
 add_rules("mode.debug", "mode.release")
 
 set_project("EnchantForge")
-set_version("1.2.0")
+set_version("1.2.5")
 
 add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
@@ -24,7 +24,7 @@ end
 
 target("EnchantForge")
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "1.2.0"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "1.2.5"})
     if is_plat("windows") then
         add_defines("NOMINMAX", "UNICODE")
         set_exceptions("none") -- To avoid conflicts with /EHa.
