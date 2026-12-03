@@ -8,7 +8,8 @@
     "description": "BDS 26.10 / LeviLamina 26.10.14 native enchantment mod",
     "tags": [
       "platform:levilamina",
-      "type:mod"
+      "type:mod",
+      "magic"
     ]
   },
   "variants": [
